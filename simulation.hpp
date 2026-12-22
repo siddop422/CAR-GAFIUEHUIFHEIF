@@ -63,7 +63,7 @@ public:
     const std::vector<Body>& bodies() const noexcept;
     const Settings& settings() const noexcept;
     double age() const noexcept;
-    Statistics statistics() const;
+    Statistics statistics(bool includeEnergy = true) const;
 
 private:
     struct Node {
