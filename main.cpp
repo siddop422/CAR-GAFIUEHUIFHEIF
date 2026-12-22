@@ -78,6 +78,11 @@ struct App {
     HGDIOBJ originalBitmap = nullptr;
     int backWidth = 0;
     int backHeight = 0;
+    HDC backgroundBuffer = nullptr;
+    HBITMAP backgroundBitmap = nullptr;
+    HGDIOBJ backgroundOriginal = nullptr;
+    int backgroundWidth = 0;
+    int backgroundHeight = 0;
     gaxlt::Simulation simulation;
     gaxlt::Statistics stats;
     std::vector<Trail> trails;
@@ -97,6 +102,7 @@ struct App {
     int width = 1440;
     int height = 920;
     double statsTimer = 0.0;
+    double energyTimer = 0.0;
     Layout layout;
 
     App() {
@@ -141,18 +147,52 @@ void strokeRoundRect(Graphics& graphics, const RectF& rect, REAL radius,
     graphics.DrawPath(&pen, &path);
 }
 
+struct FontCacheEntry {
+    int sizeHundredths = 0;
+    int style = 0;
+    Font* font = nullptr;
+};
+
+std::vector<FontCacheEntry> gFontCache;
+
+Font* cachedFont(REAL size, FontStyle style) {
+    const int sizeKey = static_cast<int>(std::lround(size * 100.0f));
+    const int styleKey = static_cast<int>(style);
+    for (const FontCacheEntry& entry : gFontCache) {
+        if (entry.sizeHundredths == sizeKey && entry.style == styleKey) {
+            return entry.font;
+        }
+    }
+    auto* font = new Font(L"Segoe UI",
+                          static_cast<REAL>(sizeKey) / 100.0f,
+                          style, UnitPixel);
+    gFontCache.push_back({sizeKey, styleKey, font});
+    return font;
+}
+
+void clearFontCache() {
+    for (FontCacheEntry& entry : gFontCache) {
+        delete entry.font;
+        entry.font = nullptr;
+    }
+    gFontCache.clear();
+}
+
 void drawText(Graphics& graphics, const std::wstring& text, REAL x, REAL y,
               REAL width, REAL height, REAL size, Color color,
               FontStyle style = FontStyleRegular,
               StringAlignment alignment = StringAlignmentNear) {
-    Font font(L"Segoe UI", size, style, UnitPixel);
+    Font* font = cachedFont(size, style);
+    if (font == nullptr) {
+        return;
+    }
     SolidBrush brush(color);
     StringFormat format;
     format.SetAlignment(alignment);
     format.SetLineAlignment(StringAlignmentCenter);
     format.SetTrimming(StringTrimmingEllipsisCharacter);
     format.SetFormatFlags(StringFormatFlagsNoWrap);
-    graphics.DrawString(text.c_str(), static_cast<INT>(text.size()), &font,
+    graphics.DrawString(text.c_str(), static_cast<INT>(text.size()), font,
                         RectF(x, y, width, height), &format, &brush);
 }
 
@@ -281,6 +321,7 @@ void drawTrails(Graphics& graphics, const App& app) {
     const std::size_t samples = std::max<std::size_t>(1, bodies.size() / 900);
     const std::size_t trailStride = std::max<std::size_t>(
         8, ((samples + 7) / 8) * 8);
+    Pen trailPen(Color(255, 255, 255, 255), 1.0f);
     for (std::size_t i = 1; i < limit; i += trailStride) {
         const Trail& trail = app.trails[i];
         if (trail.count < 2) {
@@ -292,9 +333,9 @@ void drawTrails(Graphics& graphics, const App& app) {
             const PointF to = toScreen(app, trail.at(segment));
             const BYTE alpha = static_cast<BYTE>(
                 10 + 52 * segment / trail.count);
-            Pen pen(withAlpha(base, alpha),
-                    segment + 1 == trail.count ? 1.15f : 0.75f);
-            graphics.DrawLine(&pen, from, to);
+            trailPen.SetColor(withAlpha(base, alpha));
+            trailPen.SetWidth(segment + 1 == trail.count ? 1.15f : 0.75f);
+            graphics.DrawLine(&trailPen, from, to);
         }
     }
 }
@@ -547,13 +588,20 @@ void drawBottomBar(Graphics& graphics, const App& app) {
 }
 
 void render(App& app, HDC deviceContext) {
+    if (app.backgroundBuffer != nullptr) {
+        BitBlt(deviceContext, 0, 0, app.width, app.height,
+               app.backgroundBuffer, 0, 0, SRCCOPY);
+    }
+
     Graphics graphics(deviceContext);
     graphics.SetSmoothingMode(SmoothingModeAntiAlias);
-    graphics.SetPixelOffsetMode(PixelOffsetModeHighQuality);
+    graphics.SetPixelOffsetMode(PixelOffsetModeHighSpeed);
     graphics.SetCompositingQuality(CompositingQualityHighSpeed);
     app.layout = makeLayout(app);
 
-    drawBackground(graphics, app.width, app.height);
+    if (app.backgroundBuffer == nullptr) {
+        drawBackground(graphics, app.width, app.height);
+    }
     drawGalaxy(graphics, app);
     drawPanel(graphics, app);
     drawTopBar(graphics, app);
@@ -575,6 +623,56 @@ void releaseBackBuffer(App& app) {
     app.originalBitmap = nullptr;
     app.backWidth = 0;
     app.backHeight = 0;
+}
+
+void releaseBackgroundBuffer(App& app) {
+    if (app.backgroundBuffer != nullptr &&
+        app.backgroundOriginal != nullptr) {
+        SelectObject(app.backgroundBuffer, app.backgroundOriginal);
+    }
+    if (app.backgroundBitmap != nullptr) {
+        DeleteObject(app.backgroundBitmap);
+    }
+    if (app.backgroundBuffer != nullptr) {
+        DeleteDC(app.backgroundBuffer);
+    }
+    app.backgroundBuffer = nullptr;
+    app.backgroundBitmap = nullptr;
+    app.backgroundOriginal = nullptr;
+    app.backgroundWidth = 0;
+    app.backgroundHeight = 0;
+}
+
+void ensureBackgroundBuffer(App& app, HDC reference) {
+    if (app.backgroundBuffer != nullptr &&
+        app.backgroundWidth == app.width &&
+        app.backgroundHeight == app.height) {
+        return;
+    }
+
+    releaseBackgroundBuffer(app);
+    app.backgroundBuffer = CreateCompatibleDC(reference);
+    if (app.backgroundBuffer == nullptr) {
+        return;
+    }
+    app.backgroundBitmap = CreateCompatibleBitmap(
+        reference, app.width, app.height);
+    if (app.backgroundBitmap == nullptr) {
+        DeleteDC(app.backgroundBuffer);
+        app.backgroundBuffer = nullptr;
+        return;
+    }
+
+    app.backgroundOriginal = SelectObject(
+        app.backgroundBuffer, app.backgroundBitmap);
+    app.backgroundWidth = app.width;
+    app.backgroundHeight = app.height;
+
+    Graphics backgroundGraphics(app.backgroundBuffer);
+    backgroundGraphics.SetSmoothingMode(SmoothingModeAntiAlias);
+    backgroundGraphics.SetPixelOffsetMode(PixelOffsetModeHighSpeed);
+    backgroundGraphics.SetCompositingQuality(CompositingQualityHighSpeed);
+    drawBackground(backgroundGraphics, app.width, app.height);
 }
 
 void ensureBackBuffer(App& app, HDC reference) {
@@ -605,6 +703,7 @@ void resetGalaxy(App& app) {
     app.trails.assign(app.simulation.bodies().size(), Trail{});
     app.accumulator = 0.0;
     app.statsTimer = 0.0;
+    app.energyTimer = 0.0;
     app.stats = app.simulation.statistics();
 }
 
@@ -630,9 +729,19 @@ void updateFrame(App& app) {
             recordTrails(app);
         }
         app.statsTimer += safeElapsed;
-        if (app.statsTimer >= 0.45) {
-            app.stats = app.simulation.statistics();
+        app.energyTimer += safeElapsed;
+        if (app.statsTimer >= 0.25) {
+            const double lastEnergyDrift = app.stats.energyDriftPercent;
+            app.stats = app.simulation.statistics(false);
+            app.stats.energyDriftPercent = lastEnergyDrift;
             app.statsTimer = 0.0;
+        }
+        // Energy is a tree-wide diagnostic. Refresh it less often than the
+        // inexpensive particle metrics so it does not steal time from frames.
+        if (app.energyTimer >= 1.25) {
+            app.stats.energyDriftPercent =
+                app.simulation.statistics(true).energyDriftPercent;
+            app.energyTimer = 0.0;
         }
     }
     InvalidateRect(app.window, nullptr, FALSE);
@@ -686,10 +795,12 @@ LRESULT CALLBACK windowProcedure(HWND window, UINT message,
         HDC deviceContext = BeginPaint(window, &paint);
         ensureBackBuffer(*app, deviceContext);
         if (app->backBuffer != nullptr) {
+            ensureBackgroundBuffer(*app, app->backBuffer);
             render(*app, app->backBuffer);
             BitBlt(deviceContext, 0, 0, app->width, app->height,
                    app->backBuffer, 0, 0, SRCCOPY);
         } else {
+            ensureBackgroundBuffer(*app, deviceContext);
             render(*app, deviceContext);
         }
         EndPaint(window, &paint);
@@ -830,6 +941,7 @@ LRESULT CALLBACK windowProcedure(HWND window, UINT message,
 
     case WM_DESTROY:
         KillTimer(window, kFrameTimer);
+        releaseBackgroundBuffer(*app);
         releaseBackBuffer(*app);
         PostQuitMessage(0);
         return 0;
@@ -860,6 +972,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand) {
     windowClass.hbrBackground = nullptr;
     windowClass.lpszClassName = kWindowClass;
     if (RegisterClassExW(&windowClass) == 0) {
+        clearFontCache();
         GdiplusShutdown(gdiplusToken);
         return 1;
     }
@@ -883,6 +996,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand) {
         DispatchMessageW(&message);
     }
 
+    clearFontCache();
     GdiplusShutdown(gdiplusToken);
     return static_cast<int>(message.wParam);
 }
