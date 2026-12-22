@@ -10,7 +10,7 @@ namespace gaxlt {
 namespace {
 
 constexpr int kMaximumTreeDepth = 30;
-constexpr int kLeafCapacity = 1;
+constexpr int kLeafCapacity = 4;
 constexpr double kMinimumCellSize = 1.0e-8;
 constexpr double kTwoPi = 2.0 * std::numbers::pi;
 
@@ -197,7 +197,7 @@ double Simulation::age() const noexcept {
     return age_;
 }
 
-Statistics Simulation::statistics() const {
+Statistics Simulation::statistics(bool includeEnergy) const {
     Statistics result;
     result.starCount = bodies_.empty() ? 0 : bodies_.size() - 1;
     result.age = age_;
@@ -221,11 +221,13 @@ Statistics Simulation::statistics() const {
         result.meanRadius = radiusSum / static_cast<double>(result.starCount);
         result.meanSpeed = speedSum / static_cast<double>(result.starCount);
     }
-    result.potentialEnergy = calculateEnergy() - result.kineticEnergy;
-    const double totalEnergy = result.kineticEnergy + result.potentialEnergy;
-    if (std::abs(referenceEnergy_) > 1.0e-12) {
-        result.energyDriftPercent =
-            100.0 * (totalEnergy - referenceEnergy_) / std::abs(referenceEnergy_);
+    if (includeEnergy) {
+        result.potentialEnergy = calculateEnergy() - result.kineticEnergy;
+        const double totalEnergy = result.kineticEnergy + result.potentialEnergy;
+        if (std::abs(referenceEnergy_) > 1.0e-12) {
+            result.energyDriftPercent =
+                100.0 * (totalEnergy - referenceEnergy_) / std::abs(referenceEnergy_);
+        }
     }
     return result;
 }
@@ -342,34 +344,46 @@ int Simulation::childFor(int node, Vec2 point) {
 }
 
 void Simulation::insertBody(int nodeIndex, int bodyIndex, int depth) {
-    Node& node = nodes_[static_cast<std::size_t>(nodeIndex)];
-    if (node.leaf) {
-        if (node.bodyHead < 0) {
-            node.bodyHead = bodyIndex;
-            node.bodyCount = 1;
+    const std::size_t nodeOffset = static_cast<std::size_t>(nodeIndex);
+    if (nodes_[nodeOffset].leaf) {
+        if (nodes_[nodeOffset].bodyHead < 0) {
+            nodes_[nodeOffset].bodyHead = bodyIndex;
+            nodes_[nodeOffset].bodyCount = 1;
             return;
         }
 
+        // Keep a small bucket at each leaf. This reduces tree depth and node
+        // traversal overhead while still evaluating nearby particles exactly.
         if (depth >= kMaximumTreeDepth ||
-            node.halfSize < kMinimumCellSize ||
-            node.bodyCount >= kLeafCapacity) {
-            // Subdivide a non-empty leaf while possible. At the depth/size
-            // limit, keep a short linked list so coincident stars are safe.
-            if (depth >= kMaximumTreeDepth || node.halfSize < kMinimumCellSize) {
-                nextBody_[static_cast<std::size_t>(bodyIndex)] = node.bodyHead;
-                node.bodyHead = bodyIndex;
-                ++node.bodyCount;
-                return;
+            nodes_[nodeOffset].halfSize < kMinimumCellSize) {
+            nextBody_[static_cast<std::size_t>(bodyIndex)] =
+                nodes_[nodeOffset].bodyHead;
+            nodes_[nodeOffset].bodyHead = bodyIndex;
+            ++nodes_[nodeOffset].bodyCount;
+            return;
+        }
+
+        if (nodes_[nodeOffset].bodyCount >= kLeafCapacity) {
+            // Reinsert every particle already in this bucket before placing
+            // the new one. Capturing next first keeps the linked list intact.
+            int existing = nodes_[nodeOffset].bodyHead;
+            nodes_[nodeOffset].bodyHead = -1;
+            nodes_[nodeOffset].bodyCount = 0;
+            nodes_[nodeOffset].leaf = false;
+            while (existing >= 0) {
+                const int next = nextBody_[static_cast<std::size_t>(existing)];
+                nextBody_[static_cast<std::size_t>(existing)] = -1;
+                const int child = childFor(
+                    nodeIndex, bodies_[static_cast<std::size_t>(existing)].position);
+                insertBody(child, existing, depth + 1);
+                existing = next;
             }
-
-            const int oldBody = node.bodyHead;
-            node.bodyHead = -1;
-            node.bodyCount = 0;
-            node.leaf = false;
-
-            const int oldChild = childFor(
-                nodeIndex, bodies_[static_cast<std::size_t>(oldBody)].position);
-            insertBody(oldChild, oldBody, depth + 1);
+        } else {
+            nextBody_[static_cast<std::size_t>(bodyIndex)] =
+                nodes_[nodeOffset].bodyHead;
+            nodes_[nodeOffset].bodyHead = bodyIndex;
+            ++nodes_[nodeOffset].bodyCount;
+            return;
         }
     }
 
@@ -407,54 +421,66 @@ void Simulation::aggregate(int nodeIndex) {
     }
 }
 
-Vec2 Simulation::accelerationAt(int nodeIndex, int targetIndex) const {
+Vec2 Simulation::accelerationAt(int nodeIndex, int targetIndex,
+                                           double softeningSquared,
+                                           double openingAngleSquared) const {
     Vec2 acceleration{};
     if (nodeIndex < 0) {
         return acceleration;
     }
 
     const Body& target = bodies_[static_cast<std::size_t>(targetIndex)];
-    const double softeningSquared = settings_.softening * settings_.softening;
-    const auto addContribution = [&](Vec2 sourcePosition, double sourceMass,
-                                     Vec2& sum) {
-        const Vec2 delta = sourcePosition - target.position;
-        const double distanceSquared = squaredLength(delta) + softeningSquared;
-        const double inverseDistanceCubed =
-            1.0 / (distanceSquared * std::sqrt(distanceSquared));
-        sum += delta * (settings_.gravitationalConstant * sourceMass *
-                        inverseDistanceCubed);
-    };
-
     const Node& node = nodes_[static_cast<std::size_t>(nodeIndex)];
     if (node.mass <= 0.0) {
         return acceleration;
     }
 
+    const double gravity = settings_.gravitationalConstant;
     if (node.leaf) {
         for (int body = node.bodyHead; body >= 0;
              body = nextBody_[static_cast<std::size_t>(body)]) {
-            if (body != targetIndex) {
-                const Body& source = bodies_[static_cast<std::size_t>(body)];
-                addContribution(source.position, source.mass, acceleration);
+            if (body == targetIndex) {
+                continue;
             }
+            const Body& source = bodies_[static_cast<std::size_t>(body)];
+            const double dx = source.position.x - target.position.x;
+            const double dy = source.position.y - target.position.y;
+            const double distanceSquared =
+                dx * dx + dy * dy + softeningSquared;
+            const double inverseDistance = 1.0 / std::sqrt(distanceSquared);
+            const double scale = gravity * source.mass *
+                                 inverseDistance / distanceSquared;
+            acceleration.x += dx * scale;
+            acceleration.y += dy * scale;
         }
         return acceleration;
     }
 
-    const Vec2 delta = node.centerOfMass - target.position;
-    const double distance = std::sqrt(squaredLength(delta) + softeningSquared);
+    const double dx = node.centerOfMass.x - target.position.x;
+    const double dy = node.centerOfMass.y - target.position.y;
+    const double distanceSquared = dx * dx + dy * dy + softeningSquared;
+    const double cellSize = node.halfSize * 2.0;
     const bool containsTarget =
         std::abs(target.position.x - node.center.x) <= node.halfSize &&
         std::abs(target.position.y - node.center.y) <= node.halfSize;
-    if (!containsTarget && distance > 0.0 &&
-        (node.halfSize * 2.0) / distance < settings_.openingAngle) {
-        addContribution(node.centerOfMass, node.mass, acceleration);
+
+    // Squared Barnes-Hut acceptance avoids a square root and division for
+    // nodes that must be opened. The accepted path reuses one inverse sqrt.
+    if (!containsTarget && distanceSquared > 0.0 &&
+        cellSize * cellSize < openingAngleSquared * distanceSquared) {
+        const double inverseDistance = 1.0 / std::sqrt(distanceSquared);
+        const double scale = gravity * node.mass *
+                             inverseDistance / distanceSquared;
+        acceleration.x = dx * scale;
+        acceleration.y = dy * scale;
         return acceleration;
     }
 
     for (const int child : node.children) {
         if (child >= 0) {
-            acceleration += accelerationAt(child, targetIndex);
+            acceleration += accelerationAt(child, targetIndex,
+                                           softeningSquared,
+                                           openingAngleSquared);
         }
     }
     return acceleration;
@@ -462,8 +488,12 @@ Vec2 Simulation::accelerationAt(int nodeIndex, int targetIndex) const {
 
 void Simulation::applyAccelerations() {
     rebuildTree();
+    const double softeningSquared = settings_.softening * settings_.softening;
+    const double openingAngleSquared =
+        settings_.openingAngle * settings_.openingAngle;
     for (std::size_t i = 0; i < bodies_.size(); ++i) {
-        bodies_[i].acceleration = accelerationAt(0, static_cast<int>(i));
+        bodies_[i].acceleration = accelerationAt(
+            0, static_cast<int>(i), softeningSquared, openingAngleSquared);
     }
 }
 
@@ -503,15 +533,18 @@ double Simulation::calculateEnergy() const {
             }
 
             const Vec2 delta = node.centerOfMass - target.position;
-            const double distance =
-                std::sqrt(squaredLength(delta) + softeningSquared);
+            const double distanceSquared =
+                squaredLength(delta) + softeningSquared;
             const bool containsTarget =
                 std::abs(target.position.x - node.center.x) <= node.halfSize &&
                 std::abs(target.position.y - node.center.y) <= node.halfSize;
-            if (!containsTarget && distance > 0.0 &&
-                (node.halfSize * 2.0) / distance < settings_.openingAngle) {
+            const double cellSize = node.halfSize * 2.0;
+            if (!containsTarget && distanceSquared > 0.0 &&
+                cellSize * cellSize <
+                    settings_.openingAngle * settings_.openingAngle *
+                    distanceSquared) {
                 return -settings_.gravitationalConstant * target.mass * node.mass /
-                       distance;
+                       std::sqrt(distanceSquared);
             }
 
             double sum = 0.0;
