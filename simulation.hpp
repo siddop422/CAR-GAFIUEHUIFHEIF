@@ -93,7 +93,7 @@ private:
     int childFor(int node, Vec2 point);
     void insertBody(int node, int body, int depth);
     void aggregate(int node);
-    Vec2 accelerationAt(int node, int target) const;
+    Vec2 accelerationAt(int node, int target, double softeningSquared, double openingAngleSquared) const;
     void applyAccelerations();
     void addRandomStar(double radiusBias = 0.0);
     double calculateEnergy() const;
