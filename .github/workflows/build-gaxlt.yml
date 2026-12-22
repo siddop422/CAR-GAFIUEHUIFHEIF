@@ -1,4 +1,4 @@
-name: Build GAXLT Windows
+name: Optimized Windows Release
 
 on:
   push:
@@ -6,17 +6,17 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
   build:
-    name: Build GAXLT for Windows x64
+    name: Build, test, and publish GAXLT
     runs-on: windows-latest
     steps:
       - name: Check out source
         uses: actions/checkout@v4
 
-      - name: Configure MSVC
+      - name: Configure MSVC x64
         uses: ilammy/msvc-dev-cmd@v1
         with:
           arch: x64
@@ -25,25 +25,50 @@ jobs:
         shell: pwsh
         run: New-Item -ItemType Directory -Force -Path dist | Out-Null
 
-      - name: Compile desktop application
+      - name: Compile optimized desktop executable
         shell: cmd
         run: >-
-          cl /nologo /std:c++20 /EHsc /O2 /DNDEBUG /DUNICODE /D_UNICODE
+          cl /nologo /std:c++20 /EHsc /O2 /Ob3 /Oi /Ot /GL /Gy /Gw /MT
+          /DNDEBUG /DUNICODE /D_UNICODE /fp:precise
           main.cpp simulation.cpp
-          /link /SUBSYSTEM:WINDOWS gdiplus.lib user32.lib gdi32.lib
+          /link /LTCG /OPT:REF /OPT:ICF /INCREMENTAL:NO
+          /SUBSYSTEM:WINDOWS gdiplus.lib user32.lib gdi32.lib
           /OUT:dist\GAXLT.exe
 
-      - name: Compile and run simulation tests
+      - name: Compile and run simulation regression tests
         shell: cmd
         run: |
-          cl /nologo /std:c++20 /EHsc /O2 simulation_tests.cpp simulation.cpp /Fe:dist\simulation_tests.exe
+          cl /nologo /std:c++20 /EHsc /O2 /GL /MT simulation_tests.cpp simulation.cpp /link /LTCG /OUT:dist\simulation_tests.exe
           dist\simulation_tests.exe
 
-      - name: Upload Windows executable
+      - name: Package executable
+        shell: pwsh
+        run: Compress-Archive -Path dist/GAXLT.exe -DestinationPath dist/GAXLT-Windows-x64.zip -CompressionLevel Optimal -Force
+
+      - name: Publish GitHub release
+        if: github.ref == 'refs/heads/main'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v1.1.0
+          name: GAXLT Optimized v1.1.0
+          target_commitish: ${{ github.sha }}
+          generate_release_notes: true
+          draft: false
+          prerelease: false
+          make_latest: true
+          files: |
+            dist/GAXLT.exe
+            dist/GAXLT-Windows-x64.zip
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Upload build artifact
         uses: actions/upload-artifact@v4
         with:
-          name: GAXLT-Windows-x64
-          path: dist/GAXLT.exe
+          name: GAXLT-Optimized-Windows-x64
+          path: |
+            dist/GAXLT.exe
+            dist/GAXLT-Windows-x64.zip
           if-no-files-found: error
           compression-level: 9
           retention-days: 30
