@@ -982,6 +982,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand) {
         WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT, 1440, 920,
         nullptr, nullptr, instance, &app);
     if (window == nullptr) {
+        clearFontCache();
         GdiplusShutdown(gdiplusToken);
         return 1;
     }
