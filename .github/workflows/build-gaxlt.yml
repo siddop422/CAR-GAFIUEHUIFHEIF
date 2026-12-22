@@ -1,0 +1,49 @@
+name: Build GAXLT Windows
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build GAXLT for Windows x64
+    runs-on: windows-latest
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Configure MSVC
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Create output directory
+        shell: pwsh
+        run: New-Item -ItemType Directory -Force -Path dist | Out-Null
+
+      - name: Compile desktop application
+        shell: cmd
+        run: >-
+          cl /nologo /std:c++20 /EHsc /O2 /DNDEBUG /DUNICODE /D_UNICODE
+          main.cpp simulation.cpp
+          /link /SUBSYSTEM:WINDOWS gdiplus.lib user32.lib gdi32.lib
+          /OUT:dist\GAXLT.exe
+
+      - name: Compile and run simulation tests
+        shell: cmd
+        run: |
+          cl /nologo /std:c++20 /EHsc /O2 simulation_tests.cpp simulation.cpp /Fe:dist\simulation_tests.exe
+          dist\simulation_tests.exe
+
+      - name: Upload Windows executable
+        uses: actions/upload-artifact@v4
+        with:
+          name: GAXLT-Windows-x64
+          path: dist/GAXLT.exe
+          if-no-files-found: error
+          compression-level: 9
+          retention-days: 30
