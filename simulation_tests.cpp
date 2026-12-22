@@ -84,6 +84,40 @@ void testParticleControls() {
             "energy diagnostic became non-finite after adding stars");
 }
 
+void testExactBarnesHutForceMode() {
+    gaxlt::Settings settings;
+    settings.starCount = 48;
+    settings.seed = 0xABCDEFu;
+    settings.openingAngle = 0.0001;
+    gaxlt::Simulation simulation(settings);
+
+    const auto& bodies = simulation.bodies();
+    const double softeningSquared = settings.softening * settings.softening;
+    for (std::size_t i = 0; i < bodies.size(); ++i) {
+        gaxlt::Vec2 expected{};
+        for (std::size_t j = 0; j < bodies.size(); ++j) {
+            if (i == j) {
+                continue;
+            }
+            const double dx = bodies[j].position.x - bodies[i].position.x;
+            const double dy = bodies[j].position.y - bodies[i].position.y;
+            const double distanceSquared =
+                dx * dx + dy * dy + softeningSquared;
+            const double inverseDistance = 1.0 / std::sqrt(distanceSquared);
+            const double scale = settings.gravitationalConstant *
+                bodies[j].mass * inverseDistance / distanceSquared;
+            expected.x += dx * scale;
+            expected.y += dy * scale;
+        }
+
+        const auto actual = bodies[i].acceleration;
+        const double error = std::hypot(actual.x - expected.x,
+                                        actual.y - expected.y);
+        require(error < 1.0e-10,
+                "small opening angle did not match direct gravity");
+    }
+}
+
 void testInputValidation() {
     gaxlt::Settings settings;
     settings.starCount = 0;
@@ -112,8 +146,9 @@ int main() {
         testDeterministicInitialization();
         testStableIntegrationAndMass();
         testParticleControls();
+        testExactBarnesHutForceMode();
         testInputValidation();
-        std::cout << "GAXLT simulation tests passed (4 suites).\n";
+        std::cout << "GAXLT simulation tests passed (5 suites).\n";
         return EXIT_SUCCESS;
     } catch (const std::exception& error) {
         std::cerr << "GAXLT simulation tests failed: " << error.what() << '\n';
