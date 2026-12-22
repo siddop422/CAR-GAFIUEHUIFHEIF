@@ -6,6 +6,7 @@
 #define NOMINMAX
 #include <windows.h>
 #include <windowsx.h>
+#include <objidl.h>  // GDI+ requires COM stream and imaging declarations.
 #include <gdiplus.h>
 
 #include <algorithm>
